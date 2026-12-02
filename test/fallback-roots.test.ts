@@ -4,6 +4,9 @@ import { BasicTracerProvider } from "@opentelemetry/sdk-trace-base";
 import { LangfuseSpanProcessor } from "@langfuse/otel";
 import * as tracing from "@langfuse/tracing";
 import { forceShutdownRuntime, getRuntime } from "../src/langfuse.ts";
+import { context, trace } from "@opentelemetry/api";
+import { startAgentRun, finishAgentRun } from "../src/handlers/agent.ts";
+import { getSessionRunState, runWithSession } from "../src/state.ts";
 import { startSessionObservation } from "../src/observation.ts";
 import { recordCacheWarmingDecision, recordNewUsageEntries } from "../src/handlers/cache.ts";
 import { clearAllSessionStates, state } from "../src/state.ts";
@@ -197,4 +200,51 @@ test("idle child cache roots retain parent links and costs through REST fallback
     if (previousChildFlag === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChildFlag;
   }
+}));
+
+test("external subtrees retain real OTel parents and never enter mixed REST recovery", async () => withFallback(async (runtime, batches, visible, exported) => {
+  const upstreamTrace = "a".repeat(32);
+  const stranger: any = runtime.startObservation("unrelated-ambient-span");
+  visible.add(stranger.traceId);
+  const owned = runtime.startObservation("owned-trace");
+  owned.end();
+  const roots = await Promise.all(["one", "two"].map((session, index) => runWithSession(session, async () => {
+    const spanId = String(index + 1).repeat(16);
+    const group = index === 1 ? "workflow-session" : undefined;
+    const parent = { spanId, traceId: upstreamTrace, traceFlags: 1, isRemote: true };
+    getSessionRunState().startupBinding = { sessionId: group, parent };
+    await context.with(trace.setSpan(context.active(), stranger.otelSpan), () =>
+      startAgentRun({ prompt: session }, {}));
+    const root: any = state.agentState?.root;
+    assert.equal(root.otelSpan.parentSpanContext?.spanId, spanId);
+    assert.equal(root.traceId, upstreamTrace);
+    const attempt = root.startObservation("agent-attempt");
+    const turn = attempt.startObservation("turn");
+    const generation = turn.startObservation("llm-generation", {}, { asType: "generation" });
+    const tool = turn.startObservation("tool", {}, { asType: "tool" });
+    for (const [node, directParent] of [[attempt, root], [turn, attempt], [generation, turn], [tool, turn]]) {
+      assert.equal(node.otelSpan.parentSpanContext?.spanId, directParent.id);
+      assert.equal(node.traceId, upstreamTrace);
+    }
+    for (const node of [generation, tool, turn, attempt, root]) {
+      const attributes = node.otelSpan.attributes;
+      assert.equal(attributes["session.id"], group);
+      assert.equal(attributes["langfuse.trace.name"], undefined);
+      assert.equal(attributes["langfuse.trace.input"], undefined);
+      assert.equal(attributes["user.id"], undefined);
+      if (node !== root) node.end();
+    }
+    await finishAgentRun();
+    assert.equal(root.otelSpan.attributes["langfuse.trace.output"], undefined);
+    return root;
+  })));
+  assert.notEqual(roots[0].id, roots[1].id);
+  assert.equal(stranger.otelSpan.attributes["session.id"], undefined);
+  stranger.end();
+  assert.ok((runtime.restFallback as any).observations.every((item: any) => item.traceId !== upstreamTrace));
+  await forceShutdownRuntime();
+  const entries = batches.flat().filter(e => e.type !== "score-create");
+  assert.deepEqual(entries.filter(e => e.type === "trace-create").map(e => e.body.id), [owned.traceId]);
+  assert.ok(entries.every(e => e.body.traceId !== upstreamTrace));
+  assert.equal(exported.filter(name => name === "pi-agent").length, 2);
 }));

@@ -25,7 +25,7 @@ declare module "@langfuse/tracing" {
   export function startObservation(
     name: string,
     body?: Record<string, unknown>,
-    options?: { asType?: string },
+    options?: { asType?: string; parentSpanContext?: import("@opentelemetry/api").SpanContext },
   ): unknown;
 
   export function propagateAttributes<T>(

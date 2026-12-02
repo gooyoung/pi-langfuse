@@ -83,7 +83,7 @@ export interface LangfuseRuntime {
   startObservation: (
     name: string,
     body?: ObservationUpdate,
-    options?: { asType?: "agent" | "event" | "generation" | "tool" | "span" },
+    options?: { asType?: "agent" | "event" | "generation" | "tool" | "span"; parentSpanContext?: import("@opentelemetry/api").SpanContext },
   ) => LangfuseObservation;
   propagateAttributes: (
     params: {

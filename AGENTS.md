@@ -36,7 +36,7 @@ feature documentation, prefer `README.md` and `README_CN.md`.
 
 The extension maps Pi events onto one Langfuse trace tree:
 
-- One user prompt becomes one `pi-agent` trace with a root `agent` observation.
+- By default one prompt creates one `pi-agent` trace. An explicit workflow parent attaches the same agent subtree to the caller’s trace. Only independent runs own trace IO, trace-level scores, and legacy REST replay.
 - Low-level Pi runs and automatic retries become `agent-attempt` spans inside that trace.
 - Effective prompt/tool state becomes a `system-state` event and is referenced from generations by fingerprint.
 - Provider requests become `llm-generation` observations.
@@ -149,7 +149,7 @@ When editing Langfuse integration code, be careful with:
 ### When editing scores or metadata
 
 - Update both the computation path and any documentation that describes the score names.
-- Keep trace-level scores in `finishAgentRun()` and tool-level error scores in `finishToolObservation()`
+- Keep run scores (trace-level for independent runs, agent-observation-level for external parents) in `finishAgentRun()` and tool-level error scores in `finishToolObservation()`
   unless there is a clear reason to move them.
 
 ### When editing tests

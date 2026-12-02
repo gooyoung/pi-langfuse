@@ -1,4 +1,5 @@
-import { state } from "../state.js";
+import { getSessionRunState, state } from "../state.js";
+import { warnWorkflow } from "../workflow.js";
 import { getRuntime, sendScore } from "../langfuse.js";
 import { startChildObservation } from "../observation.js";
 import {
@@ -155,6 +156,10 @@ export async function finishToolObservation(event: Record<string, unknown>) {
       .end();
     if (isError) {
       state.errorCount++;
+      if (getSessionRunState().runBinding?.parent && (!activeTool.observation.id || !state.agentState.traceId)) {
+        warnWorkflow("Skipping workflow tool score without an observation identity.");
+        return;
+      }
       await sendScore("tool_is_error", 1, {
         traceId: state.agentState.traceId,
         observationId: activeTool.observation.id,

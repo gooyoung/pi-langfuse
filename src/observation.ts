@@ -1,3 +1,4 @@
+import { getSessionRunState } from "./state.js";
 import type { LangfuseObservation, LangfuseRuntime, ObservationUpdate } from "./types.js";
 
 export async function startChildObservation({
@@ -17,6 +18,9 @@ export async function startChildObservation({
     return parent.startObservation(name, body, { asType });
   }
 
+  if (getSessionRunState().runBinding?.parent) {
+    throw new Error("Cannot attach child observation to its workflow parent");
+  }
   return (await runtime()).startObservation(name, body, { asType });
 }
 

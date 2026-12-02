@@ -13,9 +13,19 @@
 	"type": "module",
 	"packageManager": "npm@11.12.1",
 	"main": "index.ts",
+	"exports": {
+		".": "./index.ts",
+		"./sdk": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./*": "./*"
+	},
 	"files": [
 		"index.ts",
 		"src/",
+		"dist/",
+		"examples/workflow-sdk.mjs",
 		"README.md",
 		"README_CN.md",
 		"image.png",
@@ -24,6 +34,7 @@
 	],
 	"scripts": {
 		"typecheck": "tsc --noEmit",
+		"prepack": "tsc --noEmit false --declaration --outDir dist --rootDir .",
 		"test": "tsx --import=./test/reset-ambient-env.ts --test test/*.test.ts"
 	},
 	"keywords": [

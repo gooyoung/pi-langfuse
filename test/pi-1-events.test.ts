@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { createRequire, findPackageJSON } from "node:module";
 import { pathToFileURL } from "node:url";
 
-import registerExtension from "../index.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
+import registerExtension, { createLangfuseExtension } from "../index.ts";
 import { createCapturePolicy } from "../src/capture-policy.ts";
 import { DEFAULT_LIMITS } from "../src/limits.ts";
 import { startToolObservation, finishToolObservation } from "../src/handlers/tool.ts";
@@ -175,7 +176,7 @@ test("virtual routing separates selected and actual identities across requests a
 test("provider hook refreshes lazy tools, deduplicates unchanged state, and isolates sessions", async () => withState(async () => {
   const handlers = new Map<string, Function>();
   let tools = ["read", "tool_search"];
-  await registerExtension({ registerCommand() {}, on(name: string, handler: Function) { handlers.set(name, handler); },
+  await registerExtension({ registerFlag() {}, registerCommand() {}, on(name: string, handler: Function) { handlers.set(name, handler); },
     getActiveTools: () => tools } as any);
   const first = new Observation();
   const second = new Observation();
@@ -211,9 +212,20 @@ test("real Pi 1.0 runtime routes models and accounts for nested tool usage once"
   const dir = await mkdtemp(join(tmpdir(), "pi-langfuse-1-"));
   const roots: Observation[] = [];
   const errors: string[] = [];
+  const callers = new AsyncLocalStorage<string>();
+  const parents: Array<string | undefined> = [];
+  const traced = createLangfuseExtension({ getRunContext: () => {
+    const traceparent = callers.getStore();
+    return traceparent ? { traceparent } : undefined;
+  } });
   const scores: Array<{ name: string; value: number }> = [];
   __setRuntimeForTest({
-    startObservation(name, body) { const root = new Observation(name, body); roots.push(root); return root; },
+    startObservation(name, body, options) {
+      parents.push(options?.parentSpanContext?.spanId);
+      const root = new Observation(name, body);
+      roots.push(root);
+      return root;
+    },
     propagateAttributes: (_attrs, fn) => fn(),
     scoreClient: {},
     pendingScores: scores as any,
@@ -250,7 +262,7 @@ test("real Pi 1.0 runtime routes models and accounts for nested tool usage once"
     const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-      extensionFactories: [registerExtension, pi => {
+      extensionFactories: [traced, pi => {
         const tool = (name: string, execute: any) => pi.registerTool({ name, label: name, description: name,
           parameters: Type.Object({}), execute });
         tool("image", async () => ({ content: [{ type: "text", text: "image" }], details: undefined, usage: usage(20, 5) }));
@@ -296,5 +308,11 @@ test("real Pi 1.0 runtime routes models and accounts for nested tool usage once"
     assert.ok(scores.some(x => x.name === "tool_call_count" && x.value === 4));
     const result = session.messages.find(x => x.role === "toolResult") as any;
     assert.equal(result.usage.totalTokens, 41); // Pi folds descendants into the transcript only.
+    // Exercise the SDK's actual prompt -> extension callback async boundary.
+    for (const spanId of ["1".repeat(16), "2".repeat(16)]) {
+      await callers.run(`00-${"a".repeat(32)}-${spanId}-01`, () => session!.prompt("Next step"));
+    }
+    assert.deepEqual(parents, [undefined, "1".repeat(16), "2".repeat(16)]);
+    assert.deepEqual(errors, []);
   } finally { session?.dispose(); await rm(dir, { recursive: true, force: true }); }
 }));

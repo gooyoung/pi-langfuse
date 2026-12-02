@@ -39,7 +39,7 @@ test("session_shutdown waits for runtime shutdown after agent_settled", async ()
     };
     __setRuntimeForTest(runtime, 1_000);
     await registerExtension({
-      registerCommand() {},
+      registerFlag() {}, registerCommand() {},
       on(name: string, handler: (event: Record<string, unknown>, ctx: unknown) => Promise<void>) {
         handlers.set(name, handler);
       },
@@ -111,7 +111,7 @@ void test("uses logical Pi session IDs with the legacy file fallback", async () 
     };
     __setRuntimeForTest(runtime);
     await registerExtension({
-      registerCommand() {
+      registerFlag() {}, registerCommand() {
         return undefined;
       },
       on(name, handler) {

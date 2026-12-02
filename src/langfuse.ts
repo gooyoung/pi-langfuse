@@ -133,7 +133,7 @@ function delay(ms: number, signal?: AbortSignal) {
 
 function debugLog(message: string) {
   if (process.env.PI_LANGFUSE_DEBUG === "1" || process.env.PI_LANGFUSE_DEBUG === "true") {
-    console.log(message);
+    console.error(message);
   }
 }
 
@@ -542,16 +542,16 @@ function readPropagatedAttributes(observation: any): PropagatedAttributes {
   return propagated;
 }
 
-function wrapObservation(
-  observation: any,
+function recordFallbackObservation(
   store: RestFallbackStore,
+  observation: any,
+  id: string,
+  traceId: string,
   name: string,
-  body: Record<string, unknown> | undefined,
+  body?: Record<string, unknown>,
   asType?: string,
   parentObservationId?: string,
-): any {
-  const id = observation.id || randomUUID();
-  const traceId = observation.traceId || randomUUID();
+) {
   const metadata = body?.metadata && typeof body.metadata === "object" ? body.metadata as Record<string, unknown> : undefined;
   const record: RestFallbackObservation = {
     id,
@@ -581,32 +581,49 @@ function wrapObservation(
     });
   }
 
+  return record;
+}
+
+function wrapObservation(
+  observation: any,
+  store: RestFallbackStore,
+  name: string,
+  body: Record<string, unknown> | undefined,
+  asType?: string,
+  parentObservationId?: string,
+  externalTrace = false,
+): any {
+  const id = observation.id ?? (externalTrace ? undefined : randomUUID());
+  const traceId = observation.traceId ?? (externalTrace ? undefined : randomUUID());
+  const record = externalTrace ? undefined
+    : recordFallbackObservation(store, observation, id, traceId, name, body, asType, parentObservationId);
+
   return {
     ...observation,
     id,
     traceId,
     update(updateBody?: Record<string, unknown>) {
-      applyObservationUpdate(record, updateBody);
-      if (!parentObservationId) {
+      if (record) applyObservationUpdate(record, updateBody);
+      if (record && !parentObservationId) {
         applyTraceUpdate(store, traceId, updateBody);
       }
       const updated = observation.update(updateBody);
       return updated === observation ? this : updated;
     },
     end(endBody?: Record<string, unknown>) {
-      if (endBody && typeof endBody === "object") {
+      if (record && endBody && typeof endBody === "object") {
         applyObservationUpdate(record, endBody);
         if (!parentObservationId) {
           applyTraceUpdate(store, traceId, endBody);
         }
       }
-      record.endTime = nowIso();
+      if (record) record.endTime = nowIso();
       return observation.end();
     },
     startObservation(childName: string, childBody?: Record<string, unknown>, options?: { asType?: string }) {
       const inherited = readPropagatedAttributes(observation);
       const fallbackSessionId = state.currentSessionId?.slice(0, 200);
-      if (!inherited.sessionId && fallbackSessionId) {
+      if (!externalTrace && !inherited.sessionId && fallbackSessionId) {
         inherited.sessionId = fallbackSessionId;
       }
       const propagate = runtime?.propagateAttributes;
@@ -618,9 +635,10 @@ function wrapObservation(
       const child = runtime?.withRootContext
         ? runtime.withRootContext(createInheritingChild)
         : createInheritingChild();
-      return wrapObservation(child, store, childName, childBody, options?.asType, id);
+      return wrapObservation(child, store, childName, childBody, options?.asType, id, externalTrace);
     },
     setTraceIO(traceBody?: { input?: unknown; output?: unknown }) {
+      if (externalTrace) return;
       applyTraceUpdate(store, traceId, traceBody);
       return observation.setTraceIO?.(traceBody);
     },
@@ -881,10 +899,11 @@ export async function getRuntime(): Promise<LangfuseRuntime> {
       const tracerProvider = new BasicTracerProvider({ resource, spanProcessors: [spanProcessor] });
 
       runtime = {
-        startObservation: ((name: string, body?: Record<string, unknown>, options?: { asType?: string }) => {
+        startObservation: (name, body, options) => {
           const observation = restFallback.withTracerProvider!(() => (tracing as any).startObservation(name, body, options));
-          return wrapObservation(observation, restFallback, name, body, options?.asType);
-        }) as unknown as LangfuseRuntime["startObservation"],
+          return wrapObservation(observation, restFallback, name, body as Record<string, unknown>, options?.asType,
+            options?.parentSpanContext?.spanId, !!options?.parentSpanContext);
+        },
         propagateAttributes: tracing.propagateAttributes as unknown as LangfuseRuntime["propagateAttributes"],
         withRootContext: (fn) => context.with(ROOT_CONTEXT, fn),
         scoreClient: new LangfuseClient({

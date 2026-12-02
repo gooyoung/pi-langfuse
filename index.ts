@@ -1,7 +1,7 @@
 /**
  * Langfuse Observability Extension for Pi Coding Agent
  *
- * Sends one complete Langfuse trace per Pi agent run:
+ * Records each Pi run in its own trace or under an explicit workflow parent:
  * - root agent observation for the user prompt and final assistant response
  * - one generation observation per provider request
  * - one tool observation per tool call, keyed by toolCallId
@@ -10,7 +10,9 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { state, resetRunState, runWithSession, setCurrentSession } from "./src/state.js";
+import { parseWorkflowContext, isUnsampled, warnWorkflow, type LangfuseExtensionOptions } from "./src/workflow.js";
+export type { LangfuseExtensionOptions, WorkflowContext } from "./src/workflow.js";
+import { state, getSessionRunState, resetRunState, runWithSession, setCurrentSession } from "./src/state.js";
 import { bindSessionLineage } from "./src/session-lineage.js";
 import { ensureConfig, promptForConfig, loadConfig } from "./src/config.js";
 import { shutdownRuntime } from "./src/langfuse.js";
@@ -49,17 +51,26 @@ import {
 // Extension
 // ============================================
 
-export default async function (pi: ExtensionAPI) {
+export function createLangfuseExtension(options: LangfuseExtensionOptions = {}) {
+  return (pi: ExtensionAPI) => registerExtension(pi, options);
+}
+
+export default createLangfuseExtension();
+
+async function registerExtension(pi: ExtensionAPI, options: LangfuseExtensionOptions) {
   const asRecord = (value: object): Record<string, unknown> => value as unknown as Record<string, unknown>;
   if (!state.config) {
     state.config = loadConfig();
   }
 
   if (state.config) {
-    console.log("📊 Langfuse: Tracing enabled →", state.config.host);
+    console.error("📊 Langfuse: Tracing enabled →", state.config.host);
   } else {
-    console.log("📊 Langfuse: Waiting for first-run setup");
+    console.error("📊 Langfuse: Waiting for first-run setup");
   }
+
+  pi.registerFlag("langfuse-session-id", { type: "string", description: "Group observations under this Langfuse workflow session" });
+  pi.registerFlag("langfuse-traceparent", { type: "string", description: "Attach runs to this W3C traceparent for the initial Pi session" });
 
   pi.registerCommand("langfuse-setup", {
     description: "Configure Langfuse API keys for this extension",
@@ -78,7 +89,7 @@ export default async function (pi: ExtensionAPI) {
   pi.registerCommand("langfuse-status", {
     description: "Show Langfuse configuration and runtime status",
     handler: async (args, ctx) => {
-      await handleLangfuseStatusCommand(String(args ?? ""), ctx);
+      await withSession(ctx, () => handleLangfuseStatusCommand(String(args ?? ""), ctx));
     },
   });
 
@@ -106,12 +117,23 @@ export default async function (pi: ExtensionAPI) {
     }
   };
 
-  const withSession = <T>(ctx: any, fn: () => T): T => runWithSession(getSessionId(ctx) ?? state.currentSessionId, fn);
+  const withSession = <T>(ctx: any, fn: () => T): T => runWithSession(getSessionId(ctx), fn);
 
-  pi.on("session_start", async (_event, ctx) => withSession(ctx, async () => {
+  pi.on("session_start", async (event, ctx) => withSession(ctx, async () => {
+    resetRunState();
+    const session = getSessionRunState();
+    session.instance = Symbol("Pi session");
+    session.startupBinding = undefined;
+    session.workflowWarnings = undefined;
+    if (event.reason === "startup") {
+      const sessionId = pi.getFlag("langfuse-session-id");
+      const traceparent = pi.getFlag("langfuse-traceparent");
+      if (state.currentSessionId) session.startupBinding = parseWorkflowContext({ sessionId, traceparent });
+      else if (sessionId !== undefined || traceparent !== undefined) warnWorkflow("Ignoring workflow flags without a Pi session identity.");
+    }
     state.setupAttemptedThisSession = false;
     await ensureConfig(ctx);
-    resetRunState();
+    if (getSessionRunState() !== session) return;
     bindSessionLineage(ctx?.sessionManager);
     initializeSystemStateTracking(ctx);
     initializeUsageTracking(ctx);
@@ -123,14 +145,16 @@ export default async function (pi: ExtensionAPI) {
   }));
 
   pi.on("before_agent_start", async (event, ctx) => withSession(ctx, async () => {
-    await recordNewUsageEntries(ctx);
-    await startAgentRun(asRecord(event), ctx);
+    await startAgentRun(asRecord(event), ctx, options.getRunContext);
   }));
 
   pi.on("agent_start", async (event, ctx) => withSession(ctx, async () => {
-    if (!state.agentState?.root) {
+    const session = getSessionRunState();
+    if (!session.agentState?.root) {
       await startAgentRun(asRecord(event), ctx);
+      if (getSessionRunState() !== session) return;
     }
+    if (session.tracingDisabled) return;
     await startAgentAttempt();
     // The system prompt is only final here: before_agent_start handlers that
     // run after this extension may still rewrite it.
@@ -204,6 +228,7 @@ export default async function (pi: ExtensionAPI) {
   }));
 
   pi.on("agent_settled", async (_event, ctx) => withSession(ctx, async () => {
+    if (isUnsampled(getSessionRunState().runBinding)) initializeUsageTracking(ctx);
     await finishAgentRun();
   }));
 
@@ -234,8 +259,11 @@ export default async function (pi: ExtensionAPI) {
   }));
 
   pi.on("session_shutdown", async (_event, ctx) => withSession(ctx, async () => {
+    const instance = getSessionRunState().instance;
     await recordNewUsageEntries(ctx);
+    if (getSessionRunState().instance !== instance) return;
     handleSessionInterruption("Session shutdown before agent completed");
+    getSessionRunState().startupBinding = undefined;
     await shutdownRuntime();
   }));
 }

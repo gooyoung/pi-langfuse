@@ -9,7 +9,7 @@
 
 ## 这个插件提供什么
 
-- 每个用户提示词对应一个 Langfuse trace，并按 Pi 会话分组。
+- 默认每个用户提示词对应一个 Langfuse trace，按 Pi 会话分组。外层工作流也可以指定 session 和父 span。
 - 为根代理创建 `agent` 观察节点，为每次模型请求创建 `generation`，为每次工具调用创建 `tool`。
 - 记录最终助手输出、工具错误状态和追踪级别分数。
 - 提供输入、输出、工具 I/O、system prompt 和 cwd 的隐私采集开关。
@@ -43,6 +43,23 @@
    ```
 
 4. 打开 Langfuse，查看新生成的 trace。
+
+## 从外层工作流调用 Pi
+
+启动 Pi 时可传入外层调用的 W3C `traceparent` 和 Langfuse session ID。调用方与 Pi 需导出到同一个 Langfuse 项目。下面使用示例 ID，实际接入时请从启动 Pi 的那个 span 生成 carrier。
+
+```sh
+pi -p --langfuse-session-id ticket-482 \
+  --langfuse-traceparent 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 \
+  "评审这次改动"
+```
+
+- 只传 `--langfuse-session-id` 时，多个独立 trace 归入同一业务会话，各自保留 Pi 对话历史。Pi 自身的 `--session-id` 用于选择或恢复对话。
+- 传入 `--langfuse-traceparent` 时，每个 `pi-agent` 成为指定 span 的直接子节点。Pi 的输入输出和五项运行评分归属本次节点，工具错误评分归属具体工具。需要按外层 session 统计用量时，同时传入一致的 session ID。上游未采样时，整次 Pi 运行及其分数均跳过。
+- 参数绑定到启动时打开的 Pi 会话，新建、切换、fork、重载和退出都会解除绑定。运行外的 cache 与 compaction 使用独立 trace，沿用会话级分组。专属 RPC 进程可以固定一个父节点；Pi RPC 目前没有逐 prompt 的 carrier 字段。
+- Session ID 接受 1–200 个可打印 ASCII 字符，首尾不能有空白。两个字段独立校验，非法输入会在 stderr 给出原因。挂入外层的子树通过 OTel 导出。依赖旧 REST 补传的自托管环境可使用独立 trace 加 session 分组。使用 `/langfuse-status` 查看当前模式。
+
+**Node SDK** 可从 `pi-langfuse/sdk` 导入 `createLangfuseExtension`，通过 Pi 的 `extensionFactories` 加载一次。同步回调 `getRunContext({ piSessionId, messageType })` 返回的 `{ sessionId, traceparent }` 整体覆盖启动绑定；返回 `undefined` 时沿用启动绑定，抛错时建立独立 trace。在空闲会话提交顶层 prompt 时提供逐次上下文，重试、steer 和队列续跑沿用当前运行。示例包含一次性认领、清理调用上下文，以及等待关闭时导出遥测的写法。[完整 SDK 宿主示例](./examples/workflow-sdk.mjs)
 
 ## 配置
 
@@ -267,8 +284,7 @@ Langfuse v4 的 `events_only` 模式移除了旧版读取接口；compaction 和
 
 ## 在 Langfuse 中会看到什么
 
-- 每个 Pi 会话对应一个独立的 Langfuse session ID。
-- 该会话中的每个用户提示词都会生成一个独立 trace。
+- 默认使用 Pi 会话 ID 分组，每个提示词生成一条独立 trace。
 - trace 中会包含 Pi 实际显示的最终助手回复。
 - 工具执行会以工具观察节点展示参数、结果和错误状态。
   Pi 1.0 的嵌套调用（含 codemode 内部工具）按 `parentToolCallId` 建立父子关系。
@@ -288,7 +304,7 @@ Langfuse v4 的 `events_only` 模式移除了旧版读取接口；compaction 和
   即使没有活动的 agent run（恢复性 compaction 常发生在 run 结束之后）也会记录 compaction 事件；
   此时它们会在同一 session 下形成名为 `pi-session` 的独立 trace。发出 `session_compact_failed` 的 Pi 版本
   会将失败的 compaction 记为 `session-compaction-failed`：失败为 `ERROR`，取消为 `WARNING`。
-- trace 级别会记录工具调用次数、工具成功率和是否出现错误。
+- 运行评分包括工具调用次数、工具成功率和错误情况。独立运行把分数挂在 trace 上，接入外层时挂在本次 Pi agent 节点上。
 
 此包还包含一个内置 Langfuse 技能，可直接在 Pi 中查询 Langfuse 数据：
 

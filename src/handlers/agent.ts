@@ -1,11 +1,13 @@
-import { state, resetRunState, computeEvaluationScores } from "../state.js";
+import { state, resetRunState, getSessionRunState, computeEvaluationScores, type SessionRunState } from "../state.js";
 import { getRuntime, sendScore } from "../langfuse.js";
 import { ensureConfig } from "../config.js";
-import { shapePayload, truncate, extractFinalAssistant, extractAssistantOutput, getCapturePolicy } from "../utils.js";
+import { shapePayload, extractFinalAssistant, extractAssistantOutput, getCapturePolicy } from "../utils.js";
 import { closeDanglingObservations } from "./tool.js";
 import { applyCapturePolicy } from "../capture-policy.js";
 import { collectSourceMetadata } from "../source-metadata.js";
 import { sessionLineageMetadata } from "../session-lineage.js";
+import { isUnsampled, localSessionGroupId, resolveRunBinding, warnWorkflow, type LangfuseExtensionOptions, type WorkflowBinding } from "../workflow.js";
+import { recordNewUsageEntries } from "./cache.js";
 import { startChildObservation } from "../observation.js";
 
 function stringMetadata(metadata: Record<string, unknown> | undefined): Record<string, string> | undefined {
@@ -26,7 +28,7 @@ function stringMetadata(metadata: Record<string, unknown> | undefined): Record<s
 
 export function updateTraceIO(input?: unknown, output?: unknown) {
   const root = state.agentState?.root;
-  if (!root?.setTraceIO) {
+  if (!root?.setTraceIO || getSessionRunState().runBinding?.parent) {
     return;
   }
 
@@ -37,14 +39,36 @@ export function updateTraceIO(input?: unknown, output?: unknown) {
   }
 }
 
-export async function startAgentRun(event: Record<string, unknown>, ctx: any) {
-  if (!(await ensureConfig(ctx))) {
-    state.isTracingDisabled = true;
-    return;
-  }
+export function startAgentRun(event: Record<string, unknown>, ctx: any, getRunContext?: LangfuseExtensionOptions["getRunContext"]) {
+  const session = getSessionRunState();
+  if (session.startingRun) return session.startingRun;
+  if (session.agentState?.root || isUnsampled(session.runBinding)) return Promise.resolve();
 
+  const binding = session.runBinding ?? resolveRunBinding(event, getRunContext);
+  session.runBinding = binding;
+  session.startingRun = initializeRun(session, binding, event, ctx).finally(() => {
+    session.startingRun = undefined;
+  });
+  return session.startingRun;
+}
+
+async function initializeRun(session: SessionRunState, binding: WorkflowBinding, event: Record<string, unknown>, ctx: any) {
   try {
+    // Entries already present before this prompt belong to the session, even
+    // when the caller chose not to sample the upcoming run.
+    const previousUsage = recordNewUsageEntries(ctx);
+    const unsampled = isUnsampled(binding);
+    if (unsampled) session.tracingDisabled = true;
+    await previousUsage;
+    if (unsampled || getSessionRunState() !== session) return;
+    if (!(await ensureConfig(ctx))) {
+      session.tracingDisabled = true;
+      return;
+    }
+    if (getSessionRunState() !== session) return;
+    session.tracingDisabled = false;
     const rt = await getRuntime();
+    if (getSessionRunState() !== session) return;
     const cwd = String(
       (event.systemPromptOptions && typeof event.systemPromptOptions === "object"
         ? (event.systemPromptOptions as Record<string, unknown>).cwd
@@ -95,30 +119,27 @@ export async function startAgentRun(event: Record<string, unknown>, ctx: any) {
       uncachedInputTokens: 0,
     };
 
-    const root = rt.propagateAttributes(
-      {
-        sessionId: state.currentSessionId ? truncate(state.currentSessionId, 200) : undefined,
-        userId: state.config?.userId,
-        traceName: "pi-agent",
-        metadata: stringMetadata(captured.metadata),
-      },
-      () =>
-        rt.startObservation(
-          "pi-agent",
-            {
-              input: captured.input,
-              metadata: captured.metadata ?? {},
-            },
-          { asType: "agent" },
-        ),
-    );
+    const attributes = binding.parent
+      ? { sessionId: binding.sessionId }
+      : {
+          sessionId: binding.sessionId ?? localSessionGroupId(),
+          userId: state.config?.userId,
+          traceName: "pi-agent",
+          metadata: stringMetadata(captured.metadata),
+        };
+    const create = () => rt.propagateAttributes(attributes, () => rt.startObservation(
+      "pi-agent",
+      { input: captured.input, metadata: captured.metadata ?? {} },
+      { asType: "agent", parentSpanContext: binding.parent },
+    ));
+    const root = rt.withRootContext ? rt.withRootContext(create) : create();
 
     state.agentState.root = root;
     state.agentState.traceId = root.traceId;
     updateTraceIO(captured.input, undefined);
   } catch (e) {
     console.warn("📊 Langfuse: Failed to create agent observation", e);
-    state.isTracingDisabled = true;
+    session.tracingDisabled = true;
   }
 }
 
@@ -247,6 +268,9 @@ export async function finishAgentRun(event: Record<string, unknown> = {}) {
     return;
   }
 
+  const session = getSessionRunState();
+  if (session.finishingRun) return;
+  session.finishingRun = true;
   const finalEvent = Object.keys(event).length > 0 ? event : state.agentState.lastAgentEndEvent ?? {};
   const lastAssistant = extractFinalAssistant(finalEvent.messages);
   const rawOutput = lastAssistant ? extractAssistantOutput(lastAssistant) : state.agentState.latestAssistantOutput;
@@ -295,14 +319,18 @@ export async function finishAgentRun(event: Record<string, unknown> = {}) {
       .end();
     updateTraceIO(state.agentState.promptInput, captured.output);
 
-    await sendScore("tool_call_count", scores.tool_call_count, { traceId: state.agentState.traceId });
-    await sendScore("turn_count", scores.turn_count, { traceId: state.agentState.traceId });
-    await sendScore("total_tool_errors", scores.total_tool_errors, { traceId: state.agentState.traceId });
-    await sendScore("tool_success_rate", scores.tool_success_rate, { traceId: state.agentState.traceId });
-    await sendScore("session_had_errors", scores.session_had_errors, { traceId: state.agentState.traceId });
+    const target = {
+      traceId: state.agentState.traceId,
+      observationId: session.runBinding?.parent ? state.agentState.root.id : undefined,
+    };
+    if (session.runBinding?.parent && (!target.observationId || !target.traceId)) {
+      warnWorkflow("Skipping workflow run scores without an observation identity.");
+      return;
+    }
+    for (const [name, value] of Object.entries(scores)) await sendScore(name, value, target);
   } catch (e) {
     console.warn("📊 Langfuse: Failed to finish agent observation", e);
   } finally {
-    resetRunState();
+    if (getSessionRunState() === session) resetRunState();
   }
 }

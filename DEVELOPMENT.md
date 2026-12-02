@@ -118,6 +118,8 @@ The main lifecycle is:
 
 ## Trace Model
 
+Workflow flags bind to the initial Pi session. A top-level run snapshots its caller’s context before asynchronous setup. Internal maps and runtime ownership use the Pi session ID. Attached subtrees carry the explicit OTel parent, omit trace-level writes, and bypass legacy replay. Their run scores use the Pi observation ID. The SDK factory and the default extension share one registration path. `npm run prepack` builds the plain ESM SDK entry point and declarations. [SDK host example](./examples/workflow-sdk.mjs)
+
 ```text
 Trace (name: "pi-agent")
 ├── Session ID: <pi-session-id>

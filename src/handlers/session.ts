@@ -2,6 +2,7 @@ import { applyCapturePolicy } from "../capture-policy.js";
 import { getRuntime } from "../langfuse.js";
 import { startChildObservation, startSessionObservation } from "../observation.js";
 import { state } from "../state.js";
+import { sessionGroupId } from "../workflow.js";
 import { sessionLineageMetadata } from "../session-lineage.js";
 import {
   extractCostDetails,
@@ -9,7 +10,6 @@ import {
   extractUsage,
   getCapturePolicy,
   shapePayload,
-  truncate,
 } from "../utils.js";
 import type { LangfuseObservation, ObservationUpdate } from "../types.js";
 
@@ -37,7 +37,7 @@ function startCompactionObservation(
     body,
     asType,
     attributes: {
-      sessionId: state.currentSessionId ? truncate(state.currentSessionId, 200) : undefined,
+      sessionId: sessionGroupId(),
       userId: state.config?.userId,
       traceName: SESSION_TRACE_NAME,
       metadata: { piScope: "session", ...sessionLineageMetadata() },

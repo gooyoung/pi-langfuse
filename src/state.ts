@@ -1,7 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Config, AgentState } from "./types.js";
+import type { WorkflowBinding } from "./workflow.js";
 
 export interface SessionRunState {
+  instance: symbol;
+  startupBinding?: WorkflowBinding;
+  runBinding?: WorkflowBinding;
+  startingRun?: Promise<void>;
+  finishingRun?: boolean;
+  workflowWarnings?: Set<string>;
   currentModel: string;
   currentProvider: string;
   agentState: AgentState | null;
@@ -26,8 +33,9 @@ const DEFAULT_SESSION_ID = "__pi_langfuse_default_session__";
 let activeSessionId = DEFAULT_SESSION_ID;
 const sessionScope = new AsyncLocalStorage<string>();
 
-function createSessionRunState(): SessionRunState {
+function createSessionRunState(instance = Symbol("Pi session")): SessionRunState {
   return {
+    instance,
     currentModel: "",
     currentProvider: "",
     agentState: null,
@@ -146,7 +154,9 @@ export function resetRunState(sessionId = getActiveSessionId()) {
   const normalizedSessionId = normalizeSessionId(sessionId);
   const previous = state.sessionStates.get(normalizedSessionId);
   state.sessionStates.set(normalizedSessionId, {
-    ...createSessionRunState(),
+    ...createSessionRunState(previous?.instance),
+    startupBinding: previous?.startupBinding,
+    workflowWarnings: previous?.workflowWarnings,
     setupAttemptedThisSession: previous?.setupAttemptedThisSession ?? false,
     lastPromptStateHash: previous?.lastPromptStateHash,
     lastToolStateHash: previous?.lastToolStateHash,

@@ -1,0 +1,32 @@
+name: Workflow context compatibility
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        pi: ["0.86.0", "1.7.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run prepack
+      - name: Exercise SDK prompt context on the locked baseline
+        if: matrix.pi == '1.7.0'
+        run: node --import tsx --import=./test/reset-ambient-env.ts --test test/pi-1-events.test.ts
+      - name: Select Pi runtime for contract tests
+        run: npm install --no-save --package-lock=false "@earendil-works/pi-coding-agent@${{ matrix.pi }}"
+      - name: Check the SDK entry and run isolated contract tests
+        run: |
+          node --input-type=module -e 'import { createLangfuseExtension } from "pi-langfuse/sdk"; if (typeof createLangfuseExtension() !== "function") process.exit(1)'
+          node --import tsx --import=./test/reset-ambient-env.ts --test test/workflow.test.ts test/fallback-roots.test.ts

@@ -3,13 +3,10 @@ import { getRuntime } from "../langfuse.js";
 import { startChildObservation } from "../observation.js";
 import { getSessionRunState, state } from "../state.js";
 import { sessionLineageMetadata } from "../session-lineage.js";
-import { extractCostDetails, extractUsage, getCapturePolicy, truncate } from "../utils.js";
+import { extractCostDetails, extractUsage, getCapturePolicy } from "../utils.js";
+import { isUnsampled, sessionGroupId } from "../workflow.js";
 
 type RecordLike = Record<string, unknown>;
-
-function sessionIdForTrace(): string | undefined {
-  return state.currentSessionId ? truncate(state.currentSessionId, 200) : undefined;
-}
 
 export function initializeUsageTracking(ctx: any): void {
   const session = getSessionRunState();
@@ -65,7 +62,7 @@ export async function recordCacheWarmingDecision(event: RecordLike, ctx: any): P
     const runtime = await getRuntime();
     const create = () => runtime.propagateAttributes(
       {
-        sessionId: sessionIdForTrace(),
+        sessionId: sessionGroupId(),
         traceName: "pi-cache-warming",
         metadata: {
           ...sessionLineageMetadata(ctx?.sessionManager),
@@ -87,7 +84,10 @@ export async function recordCacheWarmingDecision(event: RecordLike, ctx: any): P
 }
 
 export async function recordNewUsageEntries(ctx: any): Promise<void> {
-  if (state.isTracingDisabled || !state.config) return;
+  if (state.isTracingDisabled || !state.config) {
+    if (isUnsampled(getSessionRunState().runBinding)) initializeUsageTracking(ctx);
+    return;
+  }
   const session = getSessionRunState();
   let entries: unknown;
   try {
@@ -97,6 +97,8 @@ export async function recordNewUsageEntries(ctx: any): Promise<void> {
   }
   if (!Array.isArray(entries)) return;
 
+  const parent = session.agentState?.activeTurn ?? session.agentState?.activeAttempt ?? session.agentState?.root;
+  const sessionId = sessionGroupId();
   for (const rawEntry of entries) {
     if (!rawEntry || typeof rawEntry !== "object") continue;
     const entry = rawEntry as RecordLike;
@@ -122,7 +124,7 @@ export async function recordNewUsageEntries(ctx: any): Promise<void> {
 
     try {
       const runtime = await getRuntime();
-      const parent = state.agentState?.activeTurn ?? state.agentState?.activeAttempt ?? state.agentState?.root;
+      if (getSessionRunState() !== session) return;
       const body = {
         model: typeof entry.model === "string" ? entry.model : undefined,
         usageDetails,
@@ -133,11 +135,11 @@ export async function recordNewUsageEntries(ctx: any): Promise<void> {
         ? await startChildObservation({ parent, runtime: getRuntime, name: "cache-warm", body, asType: "generation" })
         : (runtime.withRootContext
             ? runtime.withRootContext(() => runtime.propagateAttributes(
-                { sessionId: sessionIdForTrace(), traceName: "pi-cache-warm", metadata: sessionLineageMetadata(ctx?.sessionManager) },
+                { sessionId, traceName: "pi-cache-warm", metadata: sessionLineageMetadata(ctx?.sessionManager) },
                 () => runtime.startObservation("cache-warm", body, { asType: "generation" }),
               ))
             : runtime.propagateAttributes(
-                { sessionId: sessionIdForTrace(), traceName: "pi-cache-warm", metadata: sessionLineageMetadata(ctx?.sessionManager) },
+                { sessionId, traceName: "pi-cache-warm", metadata: sessionLineageMetadata(ctx?.sessionManager) },
                 () => runtime.startObservation("cache-warm", body, { asType: "generation" }),
               ));
       observation.end();

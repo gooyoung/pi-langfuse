@@ -11,12 +11,14 @@ import {
 } from "./config.js";
 import { createCapturePolicy, type PrivacyPreset, type CapturePolicy } from "./capture-policy.js";
 import { getRuntime, getLastRuntimeError, forceShutdownRuntime as shutdownLangfuseRuntime } from "./langfuse.js";
-import { state } from "./state.js";
+import { getSessionRunState, state } from "./state.js";
+import { isUnsampled } from "./workflow.js";
 import type { Config, LangfuseRuntime } from "./types.js";
 
 const PRIVACY_PRESETS = ["metadata-only", "prompts-only", "conversations", "full-debug"] as const;
 
 export interface CommandContextLike {
+  mode?: string;
   hasUI?: boolean;
   ui?: {
     notify?: (message: string, level?: "info" | "warning" | "error") => void;
@@ -44,7 +46,8 @@ function notify(ctx: CommandContextLike, message: string, level: "info" | "warni
     return;
   }
   const prefix = level === "error" ? "❌" : level === "warning" ? "⚠️" : "📊";
-  console.log(`${prefix} Langfuse: ${message}`);
+  const log = ctx.mode === "rpc" || ctx.mode === "json" ? console.error : console.log;
+  log(`${prefix} Langfuse: ${message}`);
 }
 
 function parseCommandArgs(args: string): { values: Record<string, string>; positional: string[]; malformed: string[] } {
@@ -204,6 +207,11 @@ function formatStatus(configPath: string, env: Record<string, string | undefined
     ].join("\n");
   }
 
+  const session = getSessionRunState();
+  const binding = session.runBinding ?? session.startupBinding;
+  const workflow = isUnsampled(binding) ? "upstream sampling disabled"
+    : binding?.parent ? "external parent (OTel only)"
+    : binding?.sessionId ? "external session group" : "independent";
   const safeConfig = sanitizeConfigForLog(config);
   const policy = config.capturePolicy ?? createCapturePolicy(env);
   return [
@@ -222,6 +230,7 @@ function formatStatus(configPath: string, env: Record<string, string | undefined
     `  system prompt: ${flag(policy.captureSystemPrompt)}`,
     `  cwd: ${flag(policy.captureCwd)}`,
     `  absolute paths: ${flag(policy.capturePaths)}`,
+    `Workflow tracing: ${workflow}`,
     `Active run: ${hasActiveAgentObservation() ? "yes" : "no"}`,
     `Last error: ${lastErrorSummary()}`,
   ].join("\n");
@@ -419,7 +428,7 @@ export async function handleLangfuseTestCommand(
   try {
     const rt = await (deps.getRuntime ?? getRuntime)();
     runtimeInitialized = true;
-    rt.propagateAttributes(
+    const create = () => rt.propagateAttributes(
       {
         traceName: "pi-langfuse-test",
         metadata: {
@@ -444,6 +453,8 @@ export async function handleLangfuseTestCommand(
         return observation;
       },
     );
+    if (rt.withRootContext) rt.withRootContext(create);
+    else create();
     const result = connectivity.warning ? "completed with a read warning" : "succeeded";
     notify(ctx, `Langfuse test ${result}. ${connectivity.message}; test trace sent to ${config.host}.`, connectivity.warning ? "warning" : "info");
     return true;

@@ -9,7 +9,7 @@ Langfuse observability extension for [Pi Coding Agent](https://github.com/earend
 
 ## What This Adds to Pi
 
-- One Langfuse trace per user prompt, grouped by Pi session.
+- By default, one Langfuse trace per user prompt, grouped by Pi session. External workflows can supply their own session and parent span.
 - Root `agent`, per-request `generation`, and per-tool `tool` observations.
 - Foreground child sessions keep their SDK exporters isolated, so parent telemetry continues after a child exits.
 - Final assistant output capture, generation/tool error visibility, and trace-level scores.
@@ -44,6 +44,23 @@ Langfuse observability extension for [Pi Coding Agent](https://github.com/earend
    ```
 
 4. Open Langfuse and inspect the new trace.
+
+## Calling Pi from a workflow
+
+Pass the caller’s W3C `traceparent` and Langfuse session ID when launching Pi. The caller and Pi must export to the same Langfuse project. The flag values below are examples; generate the actual carrier from the span that launches Pi.
+
+```sh
+pi -p --langfuse-session-id ticket-482 \
+  --langfuse-traceparent 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 \
+  "Review this change"
+```
+
+- Supply just `--langfuse-session-id` to group independent traces while keeping separate Pi transcripts. Pi’s own `--session-id` selects a conversation and its history.
+- Supply `--langfuse-traceparent` to attach each `pi-agent` to the caller’s span. Pi writes its IO and five run scores to that observation. Tool failures still score the tool. For session-level usage and cost, pass the caller’s session ID too. An unsampled upstream decision suppresses the entire Pi run, including scores.
+- The flags apply to the initially opened Pi session. New sessions, switches, forks, reloads and shutdown discard them. Idle cache and compaction events have their own traces and use the session-level group. The flags work for a dedicated RPC worker with a fixed parent. Pi RPC has no per-prompt carrier.
+- Session IDs accept 1–200 printable ASCII characters without surrounding whitespace. Invalid IDs or parents produce a warning on stderr; Pi validates each independently. An attached subtree uses OTel export only. Self-hosted deployments that rely on legacy REST recovery can still use session grouping with independent traces. Check the mode with `/langfuse-status`.
+
+**Node SDK.** Import `createLangfuseExtension` from `pi-langfuse/sdk` and load the factory once through Pi’s `extensionFactories`. Its synchronous `getRunContext({ piSessionId, messageType })` can return `{ sessionId, traceparent }` for one top-level prompt. The returned object replaces both startup defaults; returning `undefined` uses the startup binding. A thrown callback starts an independent trace. Use a call-scoped binding for idle prompts; retries, steering and queued continuations share the active run. The example shows two essential details: claiming the binding once and awaiting runtime disposal to flush telemetry. [Complete SDK host](./examples/workflow-sdk.mjs)
 
 ## Configuration
 
@@ -303,8 +320,7 @@ Langfuse v4 in `events_only` mode removes legacy reads; the compaction and error
 
 ## What Appears in Langfuse
 
-- Each Pi session gets its own Langfuse session ID.
-- Each user prompt within that session becomes a separate trace.
+- By default, each Pi session supplies its Langfuse session ID and each prompt creates a separate trace.
 - The trace contains the final assistant output shown in Pi.
 - Tool runs appear as tool observations with arguments, results, and error state.
   Pi 1.0 nested calls (including codemode tools) are parented by `parentToolCallId`.
@@ -331,7 +347,7 @@ Langfuse v4 in `events_only` mode removes legacy reads; the compaction and error
 - On Pi versions that emit `session_compact_failed`, failed compactions appear as
   `session-compaction-failed` events: `ERROR` for failures and `WARNING` for cancellations.
   Pi reports a cancelling extension as an abort and may omit its original error text.
-- Trace-level scores include tool counts, tool success rate, and whether the run had tool errors.
+- Run scores include tool counts, tool success rate, and whether the run had tool errors. They target the trace for independent runs and the Pi agent observation for attached runs.
 
 The package also includes a Langfuse CLI skill, so Langfuse data can be queried directly from Pi:
 

@@ -118,6 +118,8 @@ pi-langfuse/
 
 ## 追踪模型
 
+启动参数绑定在初始 Pi 会话上，顶层运行在异步初始化前读取调用上下文。内部状态与 runtime 引用使用 Pi 会话 ID。挂入外层的子树显式传递 OTel 父节点，运行评分指向 Pi observation，跳过 trace 级字段写入与旧 REST 补传。SDK 工厂与默认插件共用注册入口。`npm run prepack` 生成普通 Node 可导入的 ESM 入口与类型声明。[SDK 宿主示例](./examples/workflow-sdk.mjs)
+
 ```text
 Trace (name: "pi-agent")
 ├── Session ID: <pi-session-id>

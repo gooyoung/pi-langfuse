@@ -101,7 +101,7 @@ export function sanitizeConfigForLog(config: Pick<Config, "publicKey" | "secretK
 
 async function collectConfigFromUI(ctx: any, reason: string): Promise<Config | null> {
   if (!ctx.hasUI) {
-    console.log(`📊 Langfuse: ${reason}. Run this extension in Pi UI to complete setup, or set LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_BASE_URL.`);
+    console.error(`📊 Langfuse: ${reason}. Run this extension in Pi UI to complete setup, or set LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_BASE_URL.`);
     return null;
   }
 
